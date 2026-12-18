@@ -1,6 +1,6 @@
 # pjump
 
-Find your code projects and jump to them, fast. Type `p`, pick a project, you're there.
+I got tired of trying to find my projects, so here's a shortcut. Type `p`, pick a project, you're there.
 
 ```
 $ p
