@@ -1,0 +1,876 @@
+#!/usr/bin/env bash
+# pjump: find your code projects and jump to them.
+# Runs under bash 3.2+ (the macOS default). Shell integration for zsh and bash
+# comes from `pjump init zsh|bash`, which defines a small `p` function that cds.
+# MIT License.
+
+PJUMP_VERSION="0.1.0"
+
+CONFIG_DIR="${PJUMP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/pjump}"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="${PJUMP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pjump}"
+LAST_FILE="$STATE_DIR/last"
+
+# Values as saved in the config file (what `roots` / `config` edit).
+FILE_ROOTS=()
+FILE_DEPTH=2
+FILE_GIT_ONLY=false
+# Values in effect (config file, then PJUMP_* environment overrides).
+ROOTS=()
+DEPTH=2
+GIT_ONLY=false
+ROOTS_FROM_ENV=0
+
+QUICK=0
+FZF_ALL=0
+QUIET_WARN=0
+
+# Projects found by scan_all, as parallel arrays.
+P_PATH=()
+P_NAME=()
+P_ROOT=()
+P_GIT=()
+P_INFO=()
+
+# ---------------------------------------------------------------- helpers
+
+die()  { printf 'pjump: %s\n' "$*" >&2; exit 1; }
+warn() { [ "$QUIET_WARN" = 1 ] || printf 'pjump: %s\n' "$*" >&2; }
+ui()   { printf '%s\n' "$*" >&2; }
+
+setup_colors() {
+  if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    C_DIM=$'\033[2m' C_BOLD=$'\033[1m' C_CYAN=$'\033[36m' C_YEL=$'\033[33m'
+    C_GRN=$'\033[32m' C_RED=$'\033[31m' C_OFF=$'\033[0m'
+  else
+    C_DIM='' C_BOLD='' C_CYAN='' C_YEL='' C_GRN='' C_RED='' C_OFF=''
+  fi
+}
+
+have_tty() { { : </dev/tty; } 2>/dev/null; }
+
+# ask VAR "prompt": reads a line from the terminal. Fails on Ctrl-D.
+ask() {
+  local __answer
+  printf '%s' "$2" >&2
+  IFS= read -r __answer </dev/tty || { printf '\n' >&2; return 1; }
+  printf -v "$1" '%s' "$__answer"
+}
+
+is_number() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+to_bool() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    true|yes|on|1) printf 'true' ;;
+    *) printf 'false' ;;
+  esac
+}
+
+expand_path() {
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s' "$HOME/${1#"~/"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+collapse_path() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Absolute path of an existing directory, or fail.
+abs_dir() { (CDPATH='' cd -- "$1" 2>/dev/null && pwd); }
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# ---------------------------------------------------------------- config
+
+load_config() {
+  local line key val
+  if [ -f "$CONFIG_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="$(trim "$line")"
+      case "$line" in ''|'#'*) continue ;; esac
+      key="$(trim "${line%%=*}")"
+      val="$(trim "${line#*=}")"
+      [ "$key" = "$line" ] && continue
+      case "$key" in
+        root) FILE_ROOTS+=("$(expand_path "$val")") ;;
+        depth) FILE_DEPTH="$val" ;;
+        git_only) FILE_GIT_ONLY="$(to_bool "$val")" ;;
+      esac
+    done < "$CONFIG_FILE"
+  fi
+  is_number "$FILE_DEPTH" && [ "$FILE_DEPTH" -ge 1 ] || FILE_DEPTH=2
+
+  ROOTS=("${FILE_ROOTS[@]}")
+  DEPTH="$FILE_DEPTH"
+  GIT_ONLY="$FILE_GIT_ONLY"
+  [ -n "${PJUMP_ROOTS:-}" ] && load_env_roots
+  if [ -n "${PJUMP_DEPTH:-}" ] && is_number "$PJUMP_DEPTH" && [ "$PJUMP_DEPTH" -ge 1 ]; then
+    DEPTH="$PJUMP_DEPTH"
+  fi
+  [ -n "${PJUMP_GIT_ONLY:-}" ] && GIT_ONLY="$(to_bool "$PJUMP_GIT_ONLY")"
+}
+
+# PJUMP_ROOTS="~/code:~/work" replaces the configured roots.
+load_env_roots() {
+  local IFS=: r
+  ROOTS=()
+  ROOTS_FROM_ENV=1
+  set -f
+  for r in $PJUMP_ROOTS; do
+    [ -n "$r" ] && ROOTS+=("$(expand_path "$r")")
+  done
+  set +f
+}
+
+save_config() {
+  local r tmp="$CONFIG_FILE.tmp.$$"
+  mkdir -p "$CONFIG_DIR" || die "can't create $(collapse_path "$CONFIG_DIR")"
+  {
+    printf '# pjump config. Edit by hand, or use `pjump roots` and `pjump config`.\n'
+    printf '# The first root is where `pjump new` and `pjump clone` put projects.\n'
+    printf 'depth=%s\n' "$FILE_DEPTH"
+    printf 'git_only=%s\n' "$FILE_GIT_ONLY"
+    for r in "${FILE_ROOTS[@]}"; do
+      printf 'root=%s\n' "$(collapse_path "$r")"
+    done
+  } > "$tmp" && mv -f "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; die "can't write $(collapse_path "$CONFIG_FILE")"; }
+}
+
+guard_env_roots() {
+  [ "$ROOTS_FROM_ENV" = 1 ] && die "PJUMP_ROOTS is set, so the roots in the config file aren't used. Unset it to edit them."
+  return 0
+}
+
+# Make sure there is at least one root; run setup on first use.
+need_roots() {
+  [ ${#ROOTS[@]} -gt 0 ] && return 0
+  have_tty || die "no project folders set up yet. Run: pjump setup"
+  ui "No project folders set up yet, so let's do that first."
+  cmd_setup || exit 1
+  ROOTS=("${FILE_ROOTS[@]}")
+  ui ""
+}
+
+# ---------------------------------------------------------------- scanning
+
+add_project() {
+  P_PATH+=("$1"); P_NAME+=("$2"); P_ROOT+=("$3"); P_GIT+=("$4")
+}
+
+# Is there a git repo within $2 levels below $1?
+has_repo_below() {
+  local c
+  for c in "$1"/*/; do
+    [ -d "$c" ] || continue
+    [ -e "${c}.git" ] && return 0
+  done
+  [ "$2" -gt 1 ] || return 1
+  for c in "$1"/*/; do
+    [ -d "$c" ] || continue
+    case "$c" in */node_modules/) continue ;; esac
+    has_repo_below "${c%/}" $(( $2 - 1 )) && return 0
+  done
+  return 1
+}
+
+# scan_dir DIR REL_PREFIX LEVEL ROOT_INDEX
+# A folder with .git is a project. A folder without one that has repos further
+# down (within the depth limit) is a group, and we look inside it instead.
+scan_dir() {
+  local d name rel
+  for d in "$1"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    name="${d##*/}"
+    rel="${2:+$2/}$name"
+    if [ -e "$d/.git" ]; then
+      add_project "$d" "$rel" "$4" 1
+    elif [ "$3" -lt "$DEPTH" ] && has_repo_below "$d" $(( DEPTH - $3 )); then
+      scan_dir "$d" "$rel" $(( $3 + 1 )) "$4"
+    elif [ "$GIT_ONLY" != true ]; then
+      add_project "$d" "$rel" "$4" 0
+    fi
+  done
+}
+
+scan_all() {
+  local i r
+  for i in "${!ROOTS[@]}"; do
+    r="${ROOTS[$i]}"
+    [ "$r" = / ] || r="${r%/}"
+    if [ -d "$r" ]; then
+      scan_dir "$r" "" 1 "$i"
+    else
+      warn "folder not found: $(collapse_path "$r")"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------- git info
+
+# Branch name straight from .git/HEAD, without running git.
+head_branch() {
+  local g="$1/.git" h=''
+  if [ -f "$g" ]; then
+    IFS= read -r h < "$g"
+    h="${h#gitdir: }"
+    case "$h" in /*) g="$h" ;; *) g="$1/$h" ;; esac
+  fi
+  [ -r "$g/HEAD" ] || return 1
+  IFS= read -r h < "$g/HEAD"
+  case "$h" in
+    "ref: refs/heads/"*) printf '%s' "${h#ref: refs/heads/}" ;;
+    *) printf '(detached)' ;;
+  esac
+}
+
+# Sets FMT from `git status --porcelain=v1 -b` output in file $1.
+format_status() {
+  local head='' line branch changes=0 ahead='' behind='' re
+  {
+    IFS= read -r head
+    while IFS= read -r line; do changes=$((changes + 1)); done
+  } < "$1"
+  if [ -z "$head" ]; then
+    FMT="${C_RED}?${C_OFF}"
+    return
+  fi
+  head="${head#\#\# }"
+  case "$head" in
+    "No commits yet on "*) branch="${head#No commits yet on }" ;;
+    "Initial commit on "*) branch="${head#Initial commit on }" ;;
+    "HEAD (no branch)"*) branch="(detached)" ;;
+    *) branch="${head%%...*}"; branch="${branch%% \[*}" ;;
+  esac
+  re='ahead ([0-9]+)'
+  [[ $head =~ $re ]] && ahead="${BASH_REMATCH[1]}"
+  re='behind ([0-9]+)'
+  [[ $head =~ $re ]] && behind="${BASH_REMATCH[1]}"
+  FMT="$C_CYAN$branch$C_OFF"
+  [ "$changes" -gt 0 ] && FMT+=" $C_YEL($changes changed)$C_OFF"
+  [ -n "$ahead" ] && FMT+=" $C_GRN↑$ahead$C_OFF"
+  [ -n "$behind" ] && FMT+=" $C_RED↓$behind$C_OFF"
+}
+
+collect_info() {
+  local i n=0 jobs="${PJUMP_JOBS:-16}" b
+  is_number "$jobs" && [ "$jobs" -ge 1 ] || jobs=16
+  P_INFO=()
+
+  if [ "$QUICK" = 1 ]; then
+    for i in "${!P_PATH[@]}"; do
+      if [ "${P_GIT[$i]}" = 1 ]; then
+        b="$(head_branch "${P_PATH[$i]}")" || b='?'
+        P_INFO[$i]="$C_CYAN$b$C_OFF"
+      else
+        P_INFO[$i]="$C_DIM-$C_OFF"
+      fi
+    done
+    return
+  fi
+
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pjump.XXXXXX")" || die "can't create a temp folder"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  # Check every repo at once (in batches), without taking git's index lock.
+  for i in "${!P_PATH[@]}"; do
+    [ "${P_GIT[$i]}" = 1 ] || continue
+    GIT_OPTIONAL_LOCKS=0 git -C "${P_PATH[$i]}" status --porcelain=v1 -b \
+      > "$TMP_DIR/$i" 2>/dev/null &
+    n=$((n + 1))
+    [ $((n % jobs)) -eq 0 ] && wait
+  done
+  wait
+  for i in "${!P_PATH[@]}"; do
+    if [ "${P_GIT[$i]}" = 1 ]; then
+      format_status "$TMP_DIR/$i"
+      P_INFO[$i]="$FMT"
+    else
+      P_INFO[$i]="$C_DIM-$C_OFF"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------- display
+
+label() {
+  if [ ${#ROOTS[@]} -gt 1 ]; then
+    printf '%s  %s(%s)%s' "${P_NAME[$1]}" "$C_DIM" "$(collapse_path "${ROOTS[${P_ROOT[$1]}]}")" "$C_OFF"
+  else
+    printf '%s' "${P_NAME[$1]}"
+  fi
+}
+
+print_list() {
+  local i n w=10 last=-1
+  for i in "${!P_NAME[@]}"; do
+    n=${#P_NAME[$i]}
+    [ "$n" -gt "$w" ] && w=$n
+  done
+  [ "$w" -gt 48 ] && w=48
+  for i in "${!P_NAME[@]}"; do
+    if [ ${#ROOTS[@]} -gt 1 ] && [ "${P_ROOT[$i]}" != "$last" ]; then
+      last="${P_ROOT[$i]}"
+      [ "$i" -gt 0 ] && ui ""
+      ui "$C_BOLD$(collapse_path "${ROOTS[$last]}")$C_OFF"
+    fi
+    printf '%3d  %-*s  %s\n' $((i + 1)) "$w" "${P_NAME[$i]}" "${P_INFO[$i]}" >&2
+  done
+}
+
+# ---------------------------------------------------------------- matching
+
+# is_subseq QUERY TEXT: are QUERY's letters in TEXT, in order? (nocasematch on)
+is_subseq() {
+  local q="$1" t="$2" qi=0 ti=0
+  while [ "$qi" -lt ${#q} ]; do
+    while [ "$ti" -lt ${#t} ] && [[ "${t:ti:1}" != "${q:qi:1}" ]]; do ti=$((ti + 1)); done
+    [ "$ti" -lt ${#t} ] || return 1
+    qi=$((qi + 1)); ti=$((ti + 1))
+  done
+  return 0
+}
+
+# Fills MATCHES with project indexes: exact name, then part of the name,
+# then letters in order (so "pjm" finds "pjump"). Case is ignored.
+find_matches() {
+  local q="$1" i name
+  MATCHES=()
+  shopt -s nocasematch
+  for i in "${!P_NAME[@]}"; do
+    name="${P_NAME[$i]}"
+    [[ $name == "$q" || ${name##*/} == "$q" ]] && MATCHES+=("$i")
+  done
+  if [ ${#MATCHES[@]} -eq 0 ]; then
+    for i in "${!P_NAME[@]}"; do
+      [[ ${P_NAME[$i]} == *"$q"* ]] && MATCHES+=("$i")
+    done
+  fi
+  if [ ${#MATCHES[@]} -eq 0 ]; then
+    for i in "${!P_NAME[@]}"; do
+      is_subseq "$q" "${P_NAME[$i]}" && MATCHES+=("$i")
+    done
+  fi
+  shopt -u nocasematch
+}
+
+use_fzf() { [ "${PJUMP_FZF:-1}" != 0 ] && command -v fzf >/dev/null 2>&1; }
+
+# fzf_pick QUERY INDEX...: sets CHOSEN. Returns 2 if cancelled.
+fzf_pick() {
+  local q="$1" i pick
+  shift
+  pick="$(for i in "$@"; do printf '%s\t%s\n' "$i" "$(label "$i")"; done |
+    fzf --ansi --height=40% --reverse --delimiter="$(printf '\t')" --with-nth=2.. \
+        --query="$q" --prompt='project> ')" || return 2
+  CHOSEN="${pick%%$'\t'*}"
+}
+
+# Pick one of MATCHES into CHOSEN. Returns 1 on error, 2 if cancelled.
+choose_match() {
+  local q="$1" i k pick
+  if [ ${#MATCHES[@]} -eq 1 ]; then
+    CHOSEN="${MATCHES[0]}"
+    return 0
+  fi
+  if ! have_tty; then
+    ui "Several projects match \"$q\":"
+    for i in "${MATCHES[@]}"; do ui "  $(label "$i")"; done
+    return 1
+  fi
+  if use_fzf; then
+    fzf_pick "$q" "${MATCHES[@]}"
+    return
+  fi
+  ui "Several projects match \"$q\":"
+  k=1
+  for i in "${MATCHES[@]}"; do
+    printf '%3d  %s\n' "$k" "$(label "$i")" >&2
+    k=$((k + 1))
+  done
+  ask pick "Which one? (number, Enter to cancel): " || return 2
+  [ -z "$pick" ] && return 2
+  if is_number "$pick" && [ "$pick" -ge 1 ] && [ "$pick" -le ${#MATCHES[@]} ]; then
+    CHOSEN="${MATCHES[$((pick - 1))]}"
+    return 0
+  fi
+  ui "Not a number from the list: $pick"
+  return 1
+}
+
+# ---------------------------------------------------------------- jumping
+
+record_jump() {
+  local cur=''
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  [ -f "$LAST_FILE" ] && IFS= read -r cur < "$LAST_FILE"
+  [ "$cur" = "$1" ] && return 0
+  printf '%s\n%s\n' "$1" "$cur" > "$LAST_FILE" 2>/dev/null
+  return 0
+}
+
+# Hand the destination to the shell function (fd 3), or print it.
+go() {
+  record_jump "$1"
+  if [ -n "${PJUMP_CD_FD:-}" ]; then
+    printf '%s\n' "$1" >&3
+  else
+    printf '%s\n' "$1"
+  fi
+  exit 0
+}
+
+# ---------------------------------------------------------------- commands
+
+usage() {
+  cat <<'EOF'
+pjump: find your code projects and jump to them.
+
+  p                    list projects with git status, then pick one
+  p <name|number>      jump to a project (part of the name is enough)
+  p -                  jump back to the previous project
+  p -f [name]          pick with fzf
+  p -q ...             skip git status (faster list)
+
+  p new <name> [--in <root>]          create a project with git and go there
+  p clone <url> [dir] [--in <root>]   clone a repo and go there
+
+  p roots                       list the folders pjump searches
+  p roots add <dir>...          add folders
+  p roots rm <dir|number>...    remove folders
+  p roots default <dir|number>  where new and clone put projects
+  p config                      show settings
+  p config depth <n>            how many folder levels to look into (default 2)
+  p config git_only <true|false>  list only git repos
+  p config edit                 open the config file in $EDITOR
+  p setup                       pick your project folders interactively
+
+  pjump init zsh|bash [--cmd <name>]  print the shell setup (see README)
+
+Environment: PJUMP_ROOTS (colon-separated, overrides config), PJUMP_DEPTH,
+PJUMP_GIT_ONLY, PJUMP_FZF=0 (never use fzf), PJUMP_JOBS, NO_COLOR.
+EOF
+}
+
+cmd_pick() {
+  local q="$*" status
+  need_roots
+  scan_all
+  [ ${#P_PATH[@]} -gt 0 ] || die "no projects found. Check your folders with: p roots"
+
+  if [ "$FZF_ALL" = 1 ]; then
+    use_fzf || die "fzf isn't installed (or PJUMP_FZF=0 is set)"
+    have_tty || die "fzf needs a terminal"
+    fzf_pick "$q" "${!P_PATH[@]}"
+    [ $? -eq 0 ] || exit 0
+    go "${P_PATH[$CHOSEN]}"
+  fi
+
+  if [ -z "$q" ]; then
+    have_tty || die "no project given and no terminal to ask on"
+    collect_info
+    print_list
+    ask q "Project (number or name, Enter to stay here): " || exit 0
+    q="$(trim "$q")"
+    [ -z "$q" ] && exit 0
+  fi
+
+  if is_number "$q" && [ "$q" -ge 1 ] && [ "$q" -le ${#P_PATH[@]} ]; then
+    go "${P_PATH[$((q - 1))]}"
+  fi
+
+  find_matches "$q"
+  [ ${#MATCHES[@]} -gt 0 ] || die "no project matches: $q"
+  choose_match "$q"
+  status=$?
+  [ $status -eq 2 ] && exit 0
+  [ $status -eq 0 ] || exit 1
+  go "${P_PATH[$CHOSEN]}"
+}
+
+cmd_back() {
+  local cur='' prev=''
+  [ -f "$LAST_FILE" ] && { IFS= read -r cur; IFS= read -r prev; } < "$LAST_FILE"
+  # If you've wandered off since the last jump, go back to it; otherwise to the one before.
+  case "$PWD/" in
+    "$cur"/*) ;;
+    *) [ -n "$cur" ] && [ -d "$cur" ] && go "$cur" ;;
+  esac
+  [ -n "$prev" ] || die "no previous project yet"
+  [ -d "$prev" ] || die "previous project is gone: $(collapse_path "$prev")"
+  go "$prev"
+}
+
+# resolve_root SEL: sets RI to an index in FILE_ROOTS (or ROOTS if $2 = live).
+resolve_root() {
+  local sel="$1" i a list
+  if [ "${2:-}" = live ]; then list=("${ROOTS[@]}"); else list=("${FILE_ROOTS[@]}"); fi
+  if is_number "$sel"; then
+    [ "$sel" -ge 1 ] && [ "$sel" -le ${#list[@]} ] && { RI=$((sel - 1)); return 0; }
+    return 1
+  fi
+  a="$(abs_dir "$(expand_path "$sel")")"
+  for i in "${!list[@]}"; do
+    if [ "${list[$i]}" = "$(expand_path "$sel")" ] || { [ -n "$a" ] && [ "${list[$i]}" -ef "$a" ]; }; then
+      RI=$i
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Parse "--in X" out of the arguments; leaves the rest in ARGS and the root in TARGET_ROOT.
+parse_in() {
+  local sel=''
+  ARGS=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --in) [ $# -ge 2 ] || die "--in needs a folder"; sel="$2"; shift 2 ;;
+      --in=*) sel="${1#--in=}"; shift ;;
+      *) ARGS+=("$1"); shift ;;
+    esac
+  done
+  need_roots
+  if [ -z "$sel" ]; then
+    TARGET_ROOT="${ROOTS[0]}"
+  elif resolve_root "$sel" live; then
+    TARGET_ROOT="${ROOTS[$RI]}"
+  else
+    die "not one of your folders: $sel (see: p roots)"
+  fi
+  TARGET_ROOT="${TARGET_ROOT%/}"
+  [ -d "$TARGET_ROOT" ] || die "folder not found: $(collapse_path "$TARGET_ROOT")"
+}
+
+cmd_new() {
+  local name dest
+  parse_in "$@"
+  name="${ARGS[0]:-}"
+  [ -n "$name" ] || die "usage: p new <name> [--in <root>]"
+  dest="$TARGET_ROOT/$name"
+  [ -e "$dest" ] && die "already exists: $(collapse_path "$dest")"
+  mkdir -p -- "$dest" || exit 1
+  git -C "$dest" init -q || exit 1
+  ui "Created $(collapse_path "$dest")"
+  go "$dest"
+}
+
+cmd_clone() {
+  local url repo dest
+  parse_in "$@"
+  url="${ARGS[0]:-}"
+  [ -n "$url" ] || die "usage: p clone <url> [dir] [--in <root>]"
+  repo="${url%/}"
+  repo="${repo%/.git}"
+  repo="${repo##*[/:]}"
+  repo="${repo%.git}"
+  dest="$TARGET_ROOT/${ARGS[1]:-$repo}"
+  if [ -e "$dest" ]; then
+    ui "Already there: $(collapse_path "$dest")"
+    go "$dest"
+  fi
+  git clone -- "$url" "$dest" >&2 || exit 1
+  go "$dest"
+}
+
+list_roots() {
+  local i r note
+  if [ ${#ROOTS[@]} -eq 0 ]; then
+    echo "No project folders yet. Add one with: p roots add <dir>"
+    return
+  fi
+  [ "$ROOTS_FROM_ENV" = 1 ] && echo "(from PJUMP_ROOTS)"
+  for i in "${!ROOTS[@]}"; do
+    r="${ROOTS[$i]}"
+    note=''
+    [ "$i" -eq 0 ] && note=" ${C_DIM}(new and clone go here)${C_OFF}"
+    [ -d "$r" ] || note+=" ${C_RED}(missing)${C_OFF}"
+    printf '%3d  %s%s\n' $((i + 1)) "$(collapse_path "$r")" "$note"
+  done
+}
+
+# add_root DIR: adds to FILE_ROOTS (asks to create it if missing). No save.
+add_root() {
+  local p a r yn
+  p="$(expand_path "$1")"
+  a="$(abs_dir "$p")"
+  if [ -z "$a" ]; then
+    have_tty || { warn "not a folder: $1"; return 1; }
+    ask yn "$(collapse_path "$p") doesn't exist. Create it? [y/N] " || return 1
+    case "$yn" in y|Y|yes) mkdir -p -- "$p" && a="$(abs_dir "$p")" || return 1 ;; *) return 1 ;; esac
+  fi
+  for r in "${FILE_ROOTS[@]}"; do
+    if [ "$r" -ef "$a" ]; then
+      echo "Already added: $(collapse_path "$a")"
+      return 0
+    fi
+  done
+  FILE_ROOTS+=("$a")
+  echo "Added $(collapse_path "$a")"
+}
+
+cmd_roots() {
+  local sub="${1:-list}" i keep drop r new
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    list|ls)
+      list_roots ;;
+    add)
+      [ $# -gt 0 ] || die "usage: p roots add <dir>..."
+      guard_env_roots
+      for r in "$@"; do add_root "$r"; done
+      save_config ;;
+    rm|remove)
+      [ $# -gt 0 ] || die "usage: p roots rm <dir|number>..."
+      guard_env_roots
+      drop=' '
+      for r in "$@"; do
+        resolve_root "$r" || die "not one of your folders: $r"
+        drop+="$RI "
+      done
+      new=()
+      for i in "${!FILE_ROOTS[@]}"; do
+        case "$drop" in
+          *" $i "*) echo "Removed $(collapse_path "${FILE_ROOTS[$i]}")" ;;
+          *) new+=("${FILE_ROOTS[$i]}") ;;
+        esac
+      done
+      FILE_ROOTS=("${new[@]}")
+      save_config ;;
+    default)
+      [ $# -eq 1 ] || die "usage: p roots default <dir|number>"
+      guard_env_roots
+      resolve_root "$1" || die "not one of your folders: $1"
+      keep="${FILE_ROOTS[$RI]}"
+      new=("$keep")
+      for i in "${!FILE_ROOTS[@]}"; do
+        [ "$i" -eq "$RI" ] || new+=("${FILE_ROOTS[$i]}")
+      done
+      FILE_ROOTS=("${new[@]}")
+      save_config
+      echo "New projects and clones now go to $(collapse_path "$keep")" ;;
+    *)
+      die "unknown: p roots $sub (try: list, add, rm, default)" ;;
+  esac
+}
+
+cmd_config() {
+  local sub="${1:-show}"
+  case "$sub" in
+    show)
+      echo "Config file: $(collapse_path "$CONFIG_FILE")"
+      echo "depth=$DEPTH"
+      echo "git_only=$GIT_ONLY"
+      echo "Folders:"
+      list_roots ;;
+    depth)
+      is_number "${2:-}" && [ "$2" -ge 1 ] || die "usage: p config depth <number, 1 or more>"
+      FILE_DEPTH="$2"
+      save_config
+      echo "depth=$2" ;;
+    git_only|git-only)
+      [ -n "${2:-}" ] || die "usage: p config git_only <true|false>"
+      FILE_GIT_ONLY="$(to_bool "$2")"
+      save_config
+      echo "git_only=$FILE_GIT_ONLY" ;;
+    edit)
+      [ -f "$CONFIG_FILE" ] || save_config
+      ${VISUAL:-${EDITOR:-vi}} "$CONFIG_FILE" </dev/tty >/dev/tty ;;
+    path)
+      echo "$CONFIG_FILE" ;;
+    *)
+      die "unknown: p config $sub (try: show, depth, git_only, edit, path)" ;;
+  esac
+}
+
+count_repos() {
+  local c n=0
+  for c in "$1"/*/; do [ -e "${c}.git" ] && n=$((n + 1)); done
+  printf '%s' "$n"
+}
+
+cmd_setup() {
+  local cands=() c r dup i picks p
+  have_tty || die "setup needs a terminal"
+  ui "${C_BOLD}pjump setup${C_OFF}: which folders hold your projects?"
+  if [ ${#FILE_ROOTS[@]} -gt 0 ]; then
+    ui ""
+    ui "Already set up:"
+    list_roots >&2
+  fi
+
+  for c in "$HOME/Documents/GitHub" "$HOME/GitHub" "$HOME/Developer" "$HOME/code" "$HOME/Code" \
+           "$HOME/src" "$HOME/projects" "$HOME/Projects" "$HOME/dev" "$HOME/repos" "$HOME/workspace"; do
+    [ -d "$c" ] || continue
+    dup=0
+    for r in "${cands[@]}" "${FILE_ROOTS[@]}"; do [ "$r" -ef "$c" ] && dup=1; done
+    [ "$dup" = 0 ] && cands+=("$c")
+  done
+
+  if [ ${#cands[@]} -gt 0 ]; then
+    ui ""
+    ui "Found these:"
+    for i in "${!cands[@]}"; do
+      printf '%3d  %-32s %s\n' $((i + 1)) "$(collapse_path "${cands[$i]}")" \
+        "$C_DIM$(count_repos "${cands[$i]}") git repos$C_OFF" >&2
+    done
+    if [ ${#FILE_ROOTS[@]} -eq 0 ]; then
+      ask picks "Use which? (numbers separated by spaces, Enter for 1, 0 for none): " || return 1
+      [ -z "$picks" ] && picks=1
+    else
+      ask picks "Add any? (numbers separated by spaces, Enter for none): " || return 1
+    fi
+    for p in $picks; do
+      [ "$p" = 0 ] && continue
+      if is_number "$p" && [ "$p" -ge 1 ] && [ "$p" -le ${#cands[@]} ]; then
+        add_root "${cands[$((p - 1))]}" >&2
+      else
+        ui "Skipping $p (not a number from the list)"
+      fi
+    done
+  fi
+
+  ui ""
+  while ask p "Another folder to add (path, Enter to finish): "; do
+    p="$(trim "$p")"
+    [ -z "$p" ] && break
+    add_root "$p" >&2
+  done
+
+  [ ${#FILE_ROOTS[@]} -gt 0 ] || { ui "No folders chosen, so nothing saved."; return 1; }
+  save_config
+  ui ""
+  ui "Saved to $(collapse_path "$CONFIG_FILE"). Change it any time with: p roots"
+  if [ -z "${PJUMP_CD_FD:-}" ]; then
+    ui "To jump with \`p\`, add this to your shell's rc file and open a new terminal:"
+    ui "  eval \"\$(pjump init $(basename "${SHELL:-zsh}"))\""
+  fi
+  return 0
+}
+
+cmd_init() {
+  local shell='' name=p
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cmd) [ $# -ge 2 ] || die "--cmd needs a name"; name="$2"; shift 2 ;;
+      --cmd=*) name="${1#--cmd=}"; shift ;;
+      zsh|bash) shell="$1"; shift ;;
+      *) die "usage: pjump init zsh|bash [--cmd <name>]" ;;
+    esac
+  done
+  [ -n "$shell" ] || shell="$(basename "${SHELL:-}")"
+  [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--cmd must be letters, digits or _"
+  case "$shell" in
+    zsh) init_zsh | sed "s/__CMD__/$name/g" ;;
+    bash) init_bash | sed "s/__CMD__/$name/g" ;;
+    *) die "usage: pjump init zsh|bash [--cmd <name>]" ;;
+  esac
+}
+
+init_zsh() {
+  cat <<'EOF'
+# pjump shell setup for zsh. In ~/.zshrc, after compinit:  eval "$(pjump init zsh)"
+__CMD__() {
+  local __pjump_dest
+  __pjump_dest="$(PJUMP_CD_FD=3 command pjump "$@" 3>&1 1>&2)" || return
+  if [[ -n $__pjump_dest ]]; then
+    builtin cd -- "$__pjump_dest"
+  fi
+}
+_pjump___CMD__() {
+  if (( CURRENT == 2 )); then
+    local -a projects subcmds
+    projects=("${(@f)$(command pjump --complete 2>/dev/null)}")
+    subcmds=(new clone roots config setup help)
+    _wanted projects expl project compadd -M 'l:|=* r:|=*' -a projects
+    _wanted commands expl command compadd -a subcmds
+  elif [[ $words[2] == roots ]] && (( CURRENT == 3 )); then
+    compadd list add rm default
+  elif [[ $words[2] == roots && $words[3] == add ]]; then
+    _directories
+  elif [[ $words[2] == config ]] && (( CURRENT == 3 )); then
+    compadd show depth git_only edit path
+  fi
+}
+(( $+functions[compdef] )) && compdef _pjump___CMD__ __CMD__
+EOF
+}
+
+init_bash() {
+  cat <<'EOF'
+# pjump shell setup for bash. In ~/.bashrc:  eval "$(pjump init bash)"
+__CMD__() {
+  local __pjump_dest
+  __pjump_dest="$(PJUMP_CD_FD=3 command pjump "$@" 3>&1 1>&2)" || return
+  if [ -n "$__pjump_dest" ]; then
+    builtin cd -- "$__pjump_dest"
+  fi
+}
+_pjump___CMD___complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" line
+  COMPREPLY=()
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    while IFS= read -r line; do
+      case "$line" in "$cur"*|*/"$cur"*) COMPREPLY+=("$line") ;; esac
+    done < <(command pjump --complete 2>/dev/null; printf '%s\n' new clone roots config setup help)
+  elif [ "$COMP_CWORD" -eq 2 ] && [ "${COMP_WORDS[1]}" = roots ]; then
+    COMPREPLY=($(compgen -W "list add rm default" -- "$cur"))
+  elif [ "$COMP_CWORD" -ge 3 ] && [ "${COMP_WORDS[1]}" = roots ] && [ "${COMP_WORDS[2]}" = add ]; then
+    COMPREPLY=($(compgen -d -- "$cur"))
+  elif [ "$COMP_CWORD" -eq 2 ] && [ "${COMP_WORDS[1]}" = config ]; then
+    COMPREPLY=($(compgen -W "show depth git_only edit path" -- "$cur"))
+  fi
+}
+complete -F _pjump___CMD___complete __CMD__
+EOF
+}
+
+cmd_complete() {
+  [ ${#ROOTS[@]} -gt 0 ] || exit 0
+  QUIET_WARN=1
+  scan_all
+  [ ${#P_NAME[@]} -gt 0 ] && printf '%s\n' "${P_NAME[@]}"
+  exit 0
+}
+
+# ---------------------------------------------------------------- main
+
+main() {
+  setup_colors
+  load_config
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -q|--quick) QUICK=1; shift ;;
+      -f|--fzf) FZF_ALL=1; shift ;;
+      *) break ;;
+    esac
+  done
+  case "${1:-}" in
+    -h|--help|help) usage ;;
+    -V|--version|version) echo "pjump $PJUMP_VERSION" ;;
+    init) shift; cmd_init "$@" ;;
+    setup) cmd_setup ;;
+    roots) shift; cmd_roots "$@" ;;
+    config) shift; cmd_config "$@" ;;
+    new) shift; cmd_new "$@" ;;
+    clone) shift; cmd_clone "$@" ;;
+    --complete) cmd_complete ;;
+    -) cmd_back ;;
+    --) shift; cmd_pick "$@" ;;
+    -*) die "unknown option: $1 (see: p --help)" ;;
+    *) cmd_pick "$@" ;;
+  esac
+}
+
+main "$@"
